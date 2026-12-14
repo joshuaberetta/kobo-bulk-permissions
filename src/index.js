@@ -75,7 +75,7 @@ function handleTemplateDownload() {
 
 async function handlePermissionExport(request) {
   try {
-    const { token, baseUrl, assetUid, owner } = await request.json();
+    const { token, baseUrl, assetUid } = await request.json();
 
     if (!token || !baseUrl || !assetUid) {
       return new Response(JSON.stringify({ error: 'Missing required fields' }), {
@@ -88,6 +88,9 @@ async function handlePermissionExport(request) {
       'Authorization': `Token ${token}`,
       'Content-Type': 'application/json'
     };
+
+    const { owner, errorResponse } = await fetchAssetOwner(baseUrl, assetUid, headers);
+    if (errorResponse) return errorResponse;
 
     // Get existing permissions
     const permsUrl = `${baseUrl}/api/v2/assets/${assetUid}/permission-assignments/`;
@@ -105,10 +108,8 @@ async function handlePermissionExport(request) {
 
     const permissions = await permsRes.json();
     
-    // Filter out owner's permissions if owner is provided
-    const filteredPermissions = owner 
-      ? permissions.filter(perm => !perm.user.includes(owner))
-      : permissions;
+    // Leave the owner off the sheet: their access can't be changed here
+    const filteredPermissions = permissions.filter(perm => usernameFromUrl(perm.user) !== owner);
     
     // Convert permissions to TSV format
     const tsvData = convertPermissionsToTSV(filteredPermissions);
@@ -116,7 +117,8 @@ async function handlePermissionExport(request) {
     return new Response(tsvData, {
       headers: {
         'Content-Type': 'text/tab-separated-values',
-        'Content-Disposition': `attachment; filename="kobo_permissions_${assetUid}.tsv"`
+        'Content-Disposition': `attachment; filename="kobo_permissions_${assetUid}.tsv"`,
+        'X-Asset-Owner': owner
       }
     });
 
@@ -128,6 +130,33 @@ async function handlePermissionExport(request) {
       headers: { 'Content-Type': 'application/json' }
     });
   }
+}
+
+// Extract the username from a Kobo user URL, e.g. ".../api/v2/users/jdoe/" -> "jdoe".
+function usernameFromUrl(userUrl) {
+  return (userUrl || '').split('/').filter(p => p).pop();
+}
+
+// Look up the asset's owner from Kobo instead of asking the user to type it.
+// The owner's permission entries must be left out of the bulk POST, and matching
+// is exact so users whose names merely contain the owner's name are kept.
+// Returns { owner } on success or { errorResponse } on failure.
+async function fetchAssetOwner(baseUrl, assetUid, headers) {
+  const assetRes = await fetch(`${baseUrl}/api/v2/assets/${assetUid}/`, { headers });
+  if (!assetRes.ok) {
+    return { errorResponse: new Response(JSON.stringify({
+      error: 'Failed to fetch asset details (needed to find the owner)',
+      status: assetRes.status
+    }), { status: assetRes.status, headers: { 'Content-Type': 'application/json' } }) };
+  }
+  const asset = await assetRes.json();
+  const owner = asset.owner__username || usernameFromUrl(asset.owner);
+  if (!owner) {
+    return { errorResponse: new Response(JSON.stringify({
+      error: 'Could not determine the asset owner from Kobo'
+    }), { status: 502, headers: { 'Content-Type': 'application/json' } }) };
+  }
+  return { owner };
 }
 
 function formatFiltersForExport(filters) {
@@ -285,9 +314,9 @@ function convertPermissionsToTSV(permissions) {
 
 async function handlePermissionUpdate(request) {
   try {
-    const { token, baseUrl, assetUid, owner, users } = await request.json();
+    const { token, baseUrl, assetUid, users: requestedUsers } = await request.json();
 
-    if (!token || !baseUrl || !assetUid || !owner || !users) {
+    if (!token || !baseUrl || !assetUid || !requestedUsers) {
       return new Response(JSON.stringify({ error: 'Missing required fields' }), {
         status: 400,
         headers: { 'Content-Type': 'application/json' }
@@ -298,6 +327,13 @@ async function handlePermissionUpdate(request) {
       'Authorization': `Token ${token}`,
       'Content-Type': 'application/json'
     };
+
+    const { owner, errorResponse } = await fetchAssetOwner(baseUrl, assetUid, headers);
+    if (errorResponse) return errorResponse;
+
+    // The owner's access can't be changed; ignore them if they appear in the sheet
+    const users = requestedUsers.filter(u => (u.username || '').trim() !== owner);
+    const skippedOwner = users.length !== requestedUsers.length;
 
     // Get existing permissions
     const permsUrl = `${baseUrl}/api/v2/assets/${assetUid}/permission-assignments/`;
@@ -318,8 +354,8 @@ async function handlePermissionUpdate(request) {
 
     // Remove owner's permissions AND any users that are in the new data
     const cleanedPerms = existingPerms.filter(perm => {
-      const username = perm.user.split('/').filter(p => p).pop();
-      return !perm.user.includes(owner) && !newUsernames.includes(username);
+      const username = usernameFromUrl(perm.user);
+      return username !== owner && !newUsernames.includes(username);
     });
 
     // Build user permissions
@@ -344,7 +380,9 @@ async function handlePermissionUpdate(request) {
     return new Response(JSON.stringify({
       success: updateRes.ok,
       status: updateRes.status,
-      message: `Updated permissions for ${users.length} users on asset ${assetUid}`,
+      message: `Updated permissions for ${users.length} users on asset ${assetUid}` +
+        (skippedOwner ? ` (skipped owner ${owner}, whose access can't be changed)` : ''),
+      owner,
       data: responseData,
       debug: {
         userPermsSent: userPerms,
@@ -829,11 +867,6 @@ const HTML_CONTENT = `<!DOCTYPE html>
                     </div>
                 </div>
             </div>
-             <div class="form-group">
-                <label for="globalOwner">Owner Username (Required for Update)</label>
-                <input type="text" id="globalOwner" placeholder="your_username">
-                <div class="help-text">Used for updates. Optional for export (if provided, excludes owner from export).</div>
-            </div>
         </div>
 
         <div class="export-section">
@@ -985,8 +1018,6 @@ steve_kobo	TRUE	TRUE	TRUE	TRUE	TRUE...</div>
             const token = document.getElementById('globalToken').value.trim();
             const baseUrl = document.getElementById('globalBaseUrl').value.trim();
             const assetUid = document.getElementById('globalAssetUid').value.trim();
-            const owner = document.getElementById('globalOwner').value.trim();
-
             if (!token || !baseUrl || !assetUid) {
                 alert('Please fill in the Configuration section (Token, Base URL, Asset UID)');
                 return;
@@ -1007,11 +1038,6 @@ steve_kobo	TRUE	TRUE	TRUE	TRUE	TRUE...</div>
                     assetUid
                 };
                 
-                // Only include owner if provided
-                if (owner) {
-                    requestBody.owner = owner;
-                }
-                
                 const response = await fetch('/api/export-permissions', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -1029,7 +1055,8 @@ steve_kobo	TRUE	TRUE	TRUE	TRUE	TRUE...</div>
                     document.body.removeChild(a);
                     window.URL.revokeObjectURL(url);
                     
-                    const message = owner 
+                    const owner = response.headers.get('X-Asset-Owner');
+                    const message = owner
                         ? \`Permissions exported successfully (excluding owner: \${owner})!\`
                         : 'Permissions exported successfully!';
                     displayExportResults({ success: true, message: message }, true);
@@ -1053,11 +1080,10 @@ steve_kobo	TRUE	TRUE	TRUE	TRUE	TRUE...</div>
             const token = document.getElementById('globalToken').value.trim();
             const baseUrl = document.getElementById('globalBaseUrl').value.trim();
             const assetUid = document.getElementById('globalAssetUid').value.trim();
-            const owner = document.getElementById('globalOwner').value.trim();
             const spreadsheetData = document.getElementById('spreadsheetData').value.trim();
             
-            if (!token || !baseUrl || !assetUid || !owner) {
-                alert('Please fill in the Configuration section (Token, Base URL, Asset UID, Owner)');
+            if (!token || !baseUrl || !assetUid) {
+                alert('Please fill in the Configuration section (Token, Base URL, Asset UID)');
                 return;
             }
 
@@ -1079,7 +1105,6 @@ steve_kobo	TRUE	TRUE	TRUE	TRUE	TRUE...</div>
                         token,
                         baseUrl,
                         assetUid,
-                        owner,
                         users
                     })
                 });
