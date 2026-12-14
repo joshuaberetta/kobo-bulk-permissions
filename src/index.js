@@ -1,10 +1,25 @@
+// Bump on each user-visible change (keep package.json "version" in sync).
+export const APP_VERSION = '1.1.0';
+
+// Version plus the deployed commit and its date, e.g. "v1.1.0 · updated 2026-12-14 · 1119d2f".
+// GIT_SHA / GIT_DATE come from Docker build args (see scripts/deploy-droplet.sh);
+// without them (wrangler dev, Cloudflare) only the version is shown.
+export function buildInfo(env = {}) {
+  const parts = [`v${APP_VERSION}`];
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(env.GIT_DATE || '') ? env.GIT_DATE : null;
+  const sha = /^[0-9a-f]{7,40}$/.test(env.GIT_SHA || '') ? env.GIT_SHA.slice(0, 7) : null;
+  if (date) parts.push(`updated ${date}`);
+  if (sha) parts.push(sha);
+  return parts.join(' · ');
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
     // Serve the HTML page
     if (request.method === 'GET' && url.pathname === '/') {
-      return new Response(HTML_CONTENT, {
+      return new Response(HTML_CONTENT.replace('__BUILD_INFO__', buildInfo(env)), {
         headers: { 'Content-Type': 'text/html;charset=UTF-8' }
       });
     }
@@ -557,6 +572,14 @@ const HTML_CONTENT = `<!DOCTYPE html>
             padding: 20px;
             position: relative;
         }
+        .build-info {
+            position: absolute;
+            top: 12px;
+            right: 20px;
+            font-size: 12px;
+            color: #8a929a;
+            font-variant-numeric: tabular-nums;
+        }
         .container {
             background: #ffffff;
             border-radius: 4px;
@@ -843,6 +866,7 @@ const HTML_CONTENT = `<!DOCTYPE html>
     </style>
 </head>
 <body>
+    <div class="build-info" title="Version, last updated date and commit">__BUILD_INFO__</div>
     <div class="container">
         <h1>🔐 KoboToolbox Bulk Permission Updater</h1>
         <p class="subtitle">Update permissions for multiple users across your KoboToolbox assets</p>

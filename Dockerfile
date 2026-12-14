@@ -15,6 +15,11 @@ RUN npm install --omit=dev
 # Copy application source code
 COPY . .
 
+# Shown in the page's top-right corner (passed by scripts/deploy-droplet.sh)
+ARG GIT_SHA=""
+ARG GIT_DATE=""
+ENV GIT_SHA=$GIT_SHA GIT_DATE=$GIT_DATE
+
 # Expose the port
 EXPOSE 3000
 
